@@ -1,0 +1,3 @@
+msal
+requests
+psycopg2-binary

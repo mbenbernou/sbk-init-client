@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SBKloud IAM bootstrapper (idempotent) for a given customer/company.
+- English comments & messages
+- Idempotent resource creation with existence checks
+- Retry with backoff for ARM/Graph propagation
+- Crash-safe via local checkpoint file per company
+- Uses MSAL PublicClientApplication (Device Code flow)
+- Uses PostgreSQL via DATABASE_URL to fetch requester user info
+- Reusable classes for import in other scripts
+
+Author: SBKloud
+"""
+
+import os
+import sys
+import json
+import time
+import uuid
+import string
+import random
+import logging
+import pathlib
+from dataclasses import dataclass
+from typing import Optional, Dict, Any, List
+
+import requests
+import msal
+import psycopg2
+import psycopg2.extras
+
+
+# -----------------------------
+# Configurable internal variables
+# -----------------------------
+TENANT_NAME = "contoso.onmicrosoft.com"  # << set yours
+AUTHORITY = f"https://login.microsoftonline.com/{TENANT_NAME}"
+ARM_SCOPE = ["https://management.azure.com/.default"]
+GRAPH_SCOPE = ["https://graph.microsoft.com/.default"]
+
+# Default names/paths
+ROOT_CUSTOMERS_MG = "sbk-customers-mg"
+CHECKPOINT_DIR = pathlib.Path(".sbk_state")
+CHECKPOINT_DIR.mkdir(exist_ok=True)
+
+# Retry / backoff
+DEFAULT_RETRIES = 10
+INITIAL_BACKOFF_SEC = 3
+BACKOFF_FACTOR = 1.8
+
+# Logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("sbk-bootstrap")
+
+
+# -----------------------------
+# Utilities
+# -----------------------------
+def rand_password(length: int = 17) -> str:
+    """Generate a random 17-char password (letters+digits to avoid Graph policy issues)."""
+    alphabet = string.ascii_letters + string.digits
+    # Ensure at least one lower, one upper, one digit
+    pw = [
+        random.choice(string.ascii_lowercase),
+        random.choice(string.ascii_uppercase),
+        random.choice(string.digits),
+    ]
+    pw += [random.choice(alphabet) for _ in range(length - 3)]
+    random.shuffle(pw)
+    return "".join(pw)
+
+
+def backoff_sleep(attempt: int):
+    """Sleep with exponential backoff."""
+    delay = INITIAL_BACKOFF_SEC * (BACKOFF_FACTOR ** attempt)
+    time.sleep(delay)
+
+
+# -----------------------------
+# Token Provider (MSAL Device Code flow)
+# -----------------------------
+class TokenProvider:
+    """Provides access tokens for ARM and Graph using MSAL PublicClientApplication."""
+
+    def __init__(self, client_id: str, authority: str):
+        self.client_id = client_id
+        self.authority = authority
+        self.pca = msal.PublicClientApplication(client_id=self.client_id, authority=self.authority)
+        self._arm_token: Optional[str] = None
+        self._graph_token: Optional[str] = None
+
+    def _acquire_with_device_code(self, scopes: List[str]) -> str:
+        # Try cache first (silent)
+        accounts = self.pca.get_accounts()
+        if accounts:
+            result = self.pca.acquire_token_silent(scopes=scopes, account=accounts[0])
+            if result and "access_token" in result:
+                return result["access_token"]
+
+        # Device code flow
+        flow = self.pca.initiate_device_flow(scopes=scopes)
+        if "user_code" not in flow:
+            raise RuntimeError("Failed to create device flow")
+        print(f"[Device Code] Go to {flow['verification_uri']} and enter code: {flow['user_code']}")
+        result = self.pca.acquire_token_by_device_flow(flow)
+        if "access_token" not in result:
+            raise RuntimeError(f"Token acquisition failed: {result.get('error_description')}")
+        return result["access_token"]
+
+    def get_arm_token(self) -> str:
+        if not self._arm_token:
+            self._arm_token = self._acquire_with_device_code(ARM_SCOPE)
+        return self._arm_token
+
+    def get_graph_token(self) -> str:
+        if not self._graph_token:
+            self._graph_token = self._acquire_with_device_code(GRAPH_SCOPE)
+        return self._graph_token
+
+
+# -----------------------------
+# ARM (Management) simple client
+# -----------------------------
+class AzureManagementClient:
+    """Minimal ARM REST client for Management Groups, Subscriptions, and RBAC."""
+
+    def __init__(self, token_provider: TokenProvider):
+        self.tp = token_provider
+        self.base = "https://management.azure.com"
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.tp.get_arm_token()}",
+            "Content-Type": "application/json",
+        }
+
+    # ---- Management Groups ----
+    def get_mg(self, mg_name: str) -> Optional[Dict[str, Any]]:
+        url = f"{self.base}/providers/Microsoft.Management/managementGroups/{mg_name}?api-version=2021-04-01"
+        r = requests.get(url, headers=self._headers())
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code == 404:
+            return None
+        raise RuntimeError(f"get_mg failed: {r.status_code} {r.text}")
+
+    def create_mg(self, mg_name: str, display_name: Optional[str] = None, parent_name: Optional[str] = None) -> Dict[str, Any]:
+        """Idempotent: create MG if not exists; assign parent if provided."""
+        existing = self.get_mg(mg_name)
+        if existing:
+            return existing
+
+        body = {"name": mg_name}
+        if display_name:
+            body["displayName"] = display_name
+        if parent_name:
+            body["details"] = {"parent": {"id": f"/providers/Microsoft.Management/managementGroups/{parent_name}"}}
+
+        url = f"{self.base}/providers/Microsoft.Management/managementGroups/{mg_name}?api-version=2021-04-01"
+        r = requests.put(url, headers=self._headers(), data=json.dumps(body))
+        if r.status_code in (200, 201, 202):
+            # PUT may be async; poll until exists
+            for attempt in range(DEFAULT_RETRIES):
+                found = self.get_mg(mg_name)
+                if found:
+                    return found
+                backoff_sleep(attempt)
+            raise RuntimeError(f"Timeout waiting for MG '{mg_name}' to become available.")
+        raise RuntimeError(f"create_mg failed: {r.status_code} {r.text}")
+
+    # ---- Subscriptions ----
+    def list_subscriptions(self) -> List[Dict[str, Any]]:
+        url = f"{self.base}/subscriptions?api-version=2020-01-01"
+        r = requests.get(url, headers=self._headers())
+        if r.status_code != 200:
+            raise RuntimeError(f"list_subscriptions failed: {r.status_code} {r.text}")
+        return r.json().get("value", [])
+
+    def find_subscription_by_name(self, display_name: str) -> Optional[Dict[str, Any]]:
+        subs = self.list_subscriptions()
+        for s in subs:
+            if s.get("displayName", "").lower() == display_name.lower():
+                return s
+        return None
+
+    # ---- RBAC ----
+    def get_role_definition_id(self, subscription_id: str, role_name: str) -> Optional[str]:
+        url = (
+            f"{self.base}/subscriptions/{subscription_id}/providers/Microsoft.Authorization/roleDefinitions"
+            f"?api-version=2018-07-01&$filter=roleName%20eq%20'{requests.utils.quote(role_name, safe='')}'"
+        )
+        r = requests.get(url, headers=self._headers())
+        if r.status_code != 200:
+            raise RuntimeError(f"get_role_definition_id failed: {r.status_code} {r.text}")
+        values = r.json().get("value", [])
+        if not values:
+            return None
+        # return first match id
+        return values[0].get("id")
+
+    def has_role_assignment(self, subscription_id: str, principal_id: str, role_definition_id: str) -> bool:
+        url = (
+            f"{self.base}/subscriptions/{subscription_id}/providers/Microsoft.Authorization/roleAssignments"
+            f"?api-version=2022-04-01&$filter=principalId%20eq%20'{principal_id}'"
+        )
+        r = requests.get(url, headers=self._headers())
+        if r.status_code != 200:
+            raise RuntimeError(f"has_role_assignment failed: {r.status_code} {r.text}")
+        for item in r.json().get("value", []):
+            if item.get("properties", {}).get("roleDefinitionId", "").lower() == role_definition_id.lower():
+                return True
+        return False
+
+    def create_role_assignment(self, subscription_id: str, principal_id: str, role_definition_id: str) -> Dict[str, Any]:
+        if self.has_role_assignment(subscription_id, principal_id, role_definition_id):
+            return {"status": "exists"}
+
+        assignment_id = str(uuid.uuid4())
+        url = (
+            f"{self.base}/subscriptions/{subscription_id}/providers/Microsoft.Authorization/roleAssignments/"
+            f"{assignment_id}?api-version=2022-04-01"
+        )
+        body = {
+            "properties": {
+                "roleDefinitionId": role_definition_id,
+                "principalId": principal_id,
+                "principalType": "Group",  # or "User" if needed
+            }
+        }
+        r = requests.put(url, headers=self._headers(), data=json.dumps(body))
+        if r.status_code in (200, 201):
+            return r.json()
+        # Sometimes RBAC needs a short propagation; retry get check
+        for attempt in range(DEFAULT_RETRIES):
+            if self.has_role_assignment(subscription_id, principal_id, role_definition_id):
+                return {"status": "created_by_eventual_consistency"}
+            backoff_sleep(attempt)
+        raise RuntimeError(f"create_role_assignment failed: {r.status_code} {r.text}")
+
+
+# -----------------------------
+# Microsoft Graph minimal client
+# -----------------------------
+class GraphClient:
+    """Minimal Microsoft Graph client for Users and Groups."""
+
+    def __init__(self, token_provider: TokenProvider):
+        self.tp = token_provider
+        self.base = "https://graph.microsoft.com/v1.0"
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.tp.get_graph_token()}",
+            "Content-Type": "application/json",
+        }
+
+    # ---- Groups ----
+    def find_group_by_display_name(self, display_name: str) -> Optional[Dict[str, Any]]:
+      # OData requires single quotes inside literals to be doubled
+      safe_name = display_name.replace("'", "''")
+      url = f"{self.base}/groups"
+      params = {"$filter": f"displayName eq '{safe_name}'"}
+      r = requests.get(url, headers=self._headers(), params=params)
+      if r.status_code != 200:
+          raise RuntimeError(f"find_group_by_display_name failed: {r.status_code} {r.text}")
+      values = r.json().get("value", [])
+      return values[0] if values else None
+
+
+    def create_security_group(self, display_name: str, mail_nickname: str, description: Optional[str] = None) -> Dict[str, Any]:
+        existing = self.find_group_by_display_name(display_name)
+        if existing:
+            return existing
+        body = {
+            "displayName": display_name,
+            "mailEnabled": False,
+            "mailNickname": mail_nickname,
+            "securityEnabled": True,
+            "description": description or display_name,
+        }
+        url = f"{self.base}/groups"
+        r = requests.post(url, headers=self._headers(), data=json.dumps(body))
+        if r.status_code in (200, 201):
+            # Graph groups can be slow to propagate; retry read
+            for attempt in range(DEFAULT_RETRIES):
+                g = self.find_group_by_display_name(display_name)
+                if g:
+                    return g
+                backoff_sleep(attempt)
+            raise RuntimeError("Timeout waiting for group propagation.")
+        raise RuntimeError(f"create_security_group failed: {r.status_code} {r.text}")
+
+    # ---- Users ----
+    def find_user_by_upn(self, upn: str) -> Optional[Dict[str, Any]]:
+        url = f"{self.base}/users/{upn}"
+        r = requests.get(url, headers=self._headers())
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code == 404:
+            return None
+        # Fallback filter (in case of directory settings)
+        url2 = f"{self.base}/users?$filter=userPrincipalName eq '{upn}'"
+        r2 = requests.get(url2, headers=self._headers())
+        if r2.status_code == 200:
+            vals = r2.json().get("value", [])
+            return vals[0] if vals else None
+        return None
+
+    def create_user(self, first_name: str, last_name: str, tenant_name: str) -> Dict[str, Any]:
+        upn = f"{first_name}.{last_name}@{tenant_name}".lower()
+        user = self.find_user_by_upn(upn)
+        if user:
+            return user
+
+        password = rand_password(17)
+        body = {
+            "accountEnabled": True,
+            "displayName": f"{first_name} {last_name}",
+            "mailNickname": f"{first_name}.{last_name}".lower(),
+            "userPrincipalName": upn,
+            "passwordProfile": {
+                "password": password,
+                "forceChangePasswordNextSignIn": True,
+                "forceChangePasswordNextSignInWithMfa": True,
+            },
+        }
+        url = f"{self.base}/users"
+        r = requests.post(url, headers=self._headers(), data=json.dumps(body))
+        if r.status_code in (200, 201):
+            # Return created user with password in a secure-friendly way (omit in logs)
+            created = r.json()
+            created["_initialPassword"] = password  # attach so caller can store/hand-off securely
+            return created
+
+        # If eventual consistency, try read few times
+        for attempt in range(DEFAULT_RETRIES):
+            user = self.find_user_by_upn(upn)
+            if user:
+                user["_initialPassword"] = password
+                return user
+            backoff_sleep(attempt)
+
+        raise RuntimeError(f"create_user failed: {r.status_code} {r.text}")
+
+
+# -----------------------------
+# PostgreSQL client
+# -----------------------------
+class DbClient:
+    """Simple PostgreSQL client to fetch requester & user info."""
+
+    def __init__(self, database_url: str):
+        self.database_url = database_url
+
+    def _connect(self):
+        return psycopg2.connect(self.database_url)
+
+    def get_requester_user_id_and_billing(self, enterprise_code: str) -> Optional[Dict[str, Any]]:
+        sql = "Select requester_user_id, billing_profile from clients where enterprise_code = %s;"
+        with self._connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(sql, (enterprise_code,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {"requester_user_id": row["requester_user_id"], "billing_profile": row["billing_profile"]}
+
+    def get_user_data(self, user_id: int) -> Optional[Dict[str, Any]]:
+        sql = "Select first_name, last_name, email from users where id = %s;"
+        with self._connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(sql, (user_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {"first_name": row["first_name"], "last_name": row["last_name"], "email": row["email"]}
+
+
+# -----------------------------
+# Checkpoint manager
+# -----------------------------
+class Checkpoint:
+    """File-based checkpoint to resume workflow after crash."""
+    def __init__(self, company: str):
+        self.path = CHECKPOINT_DIR / f"{company.lower()}_checkpoint.json"
+        if not self.path.exists():
+            self._write({"steps": {}})
+
+    def _read(self) -> Dict[str, Any]:
+        with open(self.path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _write(self, data: Dict[str, Any]):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+    def done(self, step: str, payload: Optional[Dict[str, Any]] = None):
+        data = self._read()
+        data["steps"][step] = {"ok": True, "payload": payload or {}, "ts": int(time.time())}
+        self._write(data)
+
+    def is_done(self, step: str) -> bool:
+        return step in self._read().get("steps", {})
+
+    def get_payload(self, step: str) -> Optional[Dict[str, Any]]:
+        return self._read().get("steps", {}).get(step, {}).get("payload")
+
+
+# -----------------------------
+# Orchestrator
+# -----------------------------
+@dataclass
+class CompanyContext:
+    company_name: str  # e.g., "novak"
+    client_short_name: str  # same as company_name here, kept explicit
+    subscription_display_name: str  # e.g., 'sbk-cust-novak-mgmt'
+    mg_root_customer: str = ROOT_CUSTOMERS_MG
+    mg_company: str = ""
+    mg_nprd: str = "nprd"
+    mg_prd: str = "prd"
+    mg_mgmt: str = "mgmt"
+
+    def __post_init__(self):
+        base = f"sbk-{self.company_name.lower()}-mg"
+        self.mg_company = base
+
+
+class Workflow:
+    """Main workflow that is idempotent and crash-resilient."""
+
+    def __init__(self, tp: TokenProvider, arm: AzureManagementClient, graph: GraphClient, db: DbClient, ctx: CompanyContext):
+        self.tp = tp
+        self.arm = arm
+        self.graph = graph
+        self.db = db
+        self.ctx = ctx
+        self.cp = Checkpoint(ctx.company_name)
+
+    # ---- Step A: Management Groups ----
+    def step_a_management_groups(self):
+        step = "A_mgmt_groups"
+        if self.cp.is_done(step):
+            logger.info("Step A already completed.")
+            return
+
+        # Ensure parent-root exists (expected to exist in tenant)
+        root_name = self.ctx.mg_root_customer
+        if not self.arm.get_mg(root_name):
+            raise RuntimeError(f"Parent management group '{root_name}' not found. Create it first.")
+
+        # Create company MG under sbk-customers-mg
+        company_mg = self.arm.create_mg(
+            mg_name=self.ctx.mg_company,
+            display_name=f"SBK {self.ctx.company_name.upper()}",
+            parent_name=root_name,
+        )
+
+        # Create children MGs under company MG
+        for child in (self.ctx.mg_nprd, self.ctx.mg_prd, self.ctx.mg_mgmt):
+            self.arm.create_mg(mg_name=f"{self.ctx.mg_company}-{child}", display_name=child.upper(), parent_name=self.ctx.mg_company)
+
+        self.cp.done(step, {"company_mg_id": company_mg.get("id")})
+        logger.info("Step A completed: management group hierarchy ensured.")
+
+    # ---- Step B: AD Group + RBAC ----
+    def step_b_group_and_rbac(self):
+        step = "B_group_rbac"
+        if self.cp.is_done(step):
+            logger.info("Step B already completed.")
+            return
+
+        # Create (or get) security group in Entra ID
+        grp_name = f"sbk-azrbac-{self.ctx.company_name.lower()}-mgmt-readers-grp"
+        mail_nickname = grp_name.replace("-", "")
+        ad_group = self.graph.create_security_group(display_name=grp_name, mail_nickname=mail_nickname, description="RBAC readers for mgmt subscription")
+
+        # Resolve subscription by display name
+        sub = self.arm.find_subscription_by_name(self.ctx.subscription_display_name)
+        if not sub:
+            raise RuntimeError(f"Subscription '{self.ctx.subscription_display_name}' not found.")
+        subscription_id = sub["subscriptionId"]
+
+        # Get roleDefinitionIds by role name
+        roles = ["Log Analytics Data Reader", "Log Analytics Reader"]
+        role_ids = []
+        for rn in roles:
+            rd_id = self.arm.get_role_definition_id(subscription_id, rn)
+            if not rd_id:
+                raise RuntimeError(f"Role '{rn}' not found in subscription '{subscription_id}'.")
+            role_ids.append(rd_id)
+
+        # Assign roles to the group
+        principal_id = ad_group["id"]
+        for rid in role_ids:
+            self.arm.create_role_assignment(subscription_id, principal_id, rid)
+
+        self.cp.done(step, {"groupObjectId": principal_id, "subscriptionId": subscription_id})
+        logger.info("Step B completed: security group created and RBAC assigned.")
+
+    # ---- Step C: Create user from DB data ----
+    def step_c_create_user_from_db(self):
+        step = "C_user_from_db"
+        if self.cp.is_done(step):
+            logger.info("Step C already completed.")
+            return
+
+        # 1) Connect to DB and fetch requester_user_id, billing_profile
+        info = self.db.get_requester_user_id_and_billing(self.ctx.client_short_name)
+        if not info:
+            raise RuntimeError(f"No client row found for enterprise_code='{self.ctx.client_short_name}'.")
+
+        requester_user_id = info["requester_user_id"]
+
+        # 2) Get user data
+        user_data = self.db.get_user_data(requester_user_id)
+        if not user_data:
+            raise RuntimeError(f"No user found with id={requester_user_id}.")
+
+        first = (user_data["first_name"] or "").strip().lower()
+        last = (user_data["last_name"] or "").strip().lower()
+        email = (user_data["email"] or "").strip()
+
+        if not first or not last:
+            raise RuntimeError("Missing first_name/last_name in DB user record.")
+
+        # 3/4) Create user in Entra ID with 17-char random password
+        created_user = self.graph.create_user(first_name=first, last_name=last, tenant_name=TENANT_NAME)
+        # Note: created_user may carry _initialPassword (keep secret outside logs)
+        # You can store the UPN and initial password securely if needed (not printed here).
+
+        self.cp.done(step, {"userPrincipalName": created_user.get("userPrincipalName"), "emailFromDb": email})
+        logger.info("Step C completed: user ensured in Entra ID.")
+
+    # ---- Run all steps ----
+    def run(self):
+        self.step_a_management_groups()
+        self.step_b_group_and_rbac()
+        self.step_c_create_user_from_db()
+
+
+# -----------------------------
+# Entry point
+# -----------------------------
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: python sbk_iam_bootstrap.py <company_name>")
+        print("Example: python sbk_iam_bootstrap.py novak")
+        sys.exit(1)
+
+    company_name = sys.argv[1].strip().lower()
+    client_id = os.getenv("MSAL_CLIENT_ID")
+    if not client_id:
+        raise RuntimeError("Environment variable MSAL_CLIENT_ID is required (public client app id).")
+
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("Environment variable DATABASE_URL is required.")
+
+    # Build context
+    subscription_display_name = f"sbk-cust-{company_name}-mgmt"
+    ctx = CompanyContext(
+        company_name=company_name,
+        client_short_name=company_name,
+        subscription_display_name=subscription_display_name,
+    )
+
+    # Build service objects
+    tp = TokenProvider(client_id=client_id, authority=AUTHORITY)
+    arm = AzureManagementClient(token_provider=tp)
+    graph = GraphClient(token_provider=tp)
+    db = DbClient(database_url=database_url)
+
+    # Run workflow (idempotent + crash-safe)
+    wf = Workflow(tp=tp, arm=arm, graph=graph, db=db, ctx=ctx)
+    wf.run()
+
+    print(f"✅ Done. Workflow completed (or already up-to-date) for company: {company_name}")
+    print(f"Checkpoint file: {CHECKPOINT_DIR / (company_name + '_checkpoint.json')}")
+    print("Note: If a user was created, the initial password is attached to the returned payload in memory;")
+    print("      persist or communicate it securely according to your process (not printed here).")
+
+
+if __name__ == "__main__":
+    main()
